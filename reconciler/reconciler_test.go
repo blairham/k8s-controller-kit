@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -93,10 +95,15 @@ type target struct {
 	planErr error
 	have    map[string]bool
 	refuse  map[string]bool
+	// fresh holds items created since the last plan, while lagOnce is set.
+	fresh   map[string]bool
 	log     []string
 	opened  int
 	revoked bool
 	prune   bool
+	// lagOnce hides items from the first plan after they are created, as a
+	// broker's metadata lags the topics it has just created.
+	lagOnce bool
 }
 
 type step struct {
@@ -126,6 +133,12 @@ func (s step) Apply(context.Context) error {
 		return fmt.Errorf("refused %s", s.item)
 	}
 	s.t.have[s.item] = true
+	if s.t.lagOnce {
+		if s.t.fresh == nil {
+			s.t.fresh = map[string]bool{}
+		}
+		s.t.fresh[s.item] = true
+	}
 	return nil
 }
 
@@ -140,6 +153,11 @@ func (s session) Plan(context.Context) (*plan.Plan, error) {
 	}
 	var p plan.Plan
 	for _, item := range s.w.Spec.Want {
+		if s.t.fresh[item] {
+			delete(s.t.fresh, item) // seen as missing once, then present
+			p.Add(step{t: s.t, item: item, bestEffort: strings.HasPrefix(item, "soft-")})
+			continue
+		}
 		if !s.t.have[item] {
 			p.Add(step{t: s.t, item: item, bestEffort: strings.HasPrefix(item, "soft-")})
 		}
@@ -505,5 +523,95 @@ func TestNilMetricsIsAllowed(t *testing.T) {
 	h.r.Metrics = nil
 	if _, err := h.reconcile(t); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The re-plan right after an apply can see what was just applied as still
+// missing (a broker's metadata catching up with topics it has just created).
+// Status writes do not reconcile, so returning the drift interval there left
+// the resource Converged=False for an hour: k5s rigs on kafka-access-controller
+// 0.0.4 timed out with every topic "pending" that was already on the broker.
+func TestPendingAfterApplyIsReplannedSoon(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, &widget{Spec: widgetSpec{Want: []string{"a", "b"}}})
+	h.t.lagOnce = true
+
+	res, err := h.reconcile(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := cond(t, h.get(t), reconciler.ConditionConverged); c.Status != metav1.ConditionFalse {
+		t.Fatalf("Converged = %+v, want False while the target lags", c)
+	}
+	if res.RequeueAfter != reconciler.DefaultPendingRetry {
+		t.Fatalf("RequeueAfter = %v, want %v: a pending re-plan must be looked at again soon",
+			res.RequeueAfter, reconciler.DefaultPendingRetry)
+	}
+
+	// The requeue sees the target caught up: converged, back to the drift interval.
+	res, err = h.reconcile(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := cond(t, h.get(t), reconciler.ConditionConverged); c.Status != metav1.ConditionTrue {
+		t.Fatalf("Converged = %+v, want True once the target caught up", c)
+	}
+	if res.RequeueAfter != reconciler.DefaultDriftInterval {
+		t.Fatalf("RequeueAfter = %v, want the drift interval once converged", res.RequeueAfter)
+	}
+}
+
+// A step that stays pending for good (a refused best-effort one) must not
+// re-apply every few seconds: the retry doubles up to the drift interval, and
+// starts over once the resource converges.
+func TestPendingRetryBacksOffToTheDriftInterval(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, &widget{Spec: widgetSpec{Want: []string{"a", "soft-b"}}})
+	h.t.refuse["soft-b"] = true
+	h.r.PendingRetry = time.Minute
+	h.r.DriftInterval = 10 * time.Minute
+
+	got := make([]time.Duration, 0, 6)
+	for range 6 {
+		res, err := h.reconcile(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, res.RequeueAfter)
+	}
+	want := []time.Duration{
+		time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute,
+		10 * time.Minute, 10 * time.Minute,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("RequeueAfter sequence = %v, want %v", got, want)
+	}
+
+	// Converging resets the streak: the next pending pass starts at PendingRetry.
+	delete(h.t.refuse, "soft-b")
+	if res, err := h.reconcile(t); err != nil || res.RequeueAfter != 10*time.Minute {
+		t.Fatalf("converged reconcile = %v, %v; want the drift interval", res.RequeueAfter, err)
+	}
+	h.t.lagOnce = true
+	w := h.get(t)
+	w.Spec.Want = append(w.Spec.Want, "c")
+	if err := h.c.Update(context.Background(), w); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := h.reconcile(t); err != nil || res.RequeueAfter != time.Minute {
+		t.Fatalf("first pending pass after converging = %v, %v; want PendingRetry again", res.RequeueAfter, err)
+	}
+}
+
+// Observe applies nothing, so it has nothing to retry: it keeps the drift interval.
+func TestObserveKeepsTheDriftInterval(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, &widget{Spec: widgetSpec{Want: []string{"a"}, Observe: true}})
+	res, err := h.reconcile(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != reconciler.DefaultDriftInterval {
+		t.Fatalf("RequeueAfter = %v, want the drift interval in observe mode", res.RequeueAfter)
 	}
 }
