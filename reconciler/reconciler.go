@@ -11,11 +11,13 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -41,6 +43,10 @@ const (
 	// DefaultDriftInterval is how often a resource is re-reconciled with no
 	// event, so out-of-band changes get corrected.
 	DefaultDriftInterval = time.Hour
+
+	// DefaultPendingRetry is the first wait before re-planning a resource
+	// whose plan right after an apply is not empty. See Reconciler.PendingRetry.
+	DefaultPendingRetry = 2 * time.Second
 
 	// maxPending caps the Pending list; the pending count stays exact.
 	maxPending = 50
@@ -116,6 +122,10 @@ type Reconciler[T client.Object] struct {
 	// Finalizer is added only while deletion has work to do.
 	Finalizer string
 
+	// pendingStreak counts each resource's consecutive pending passes
+	// (see PendingRetry).
+	pendingStreak map[types.NamespacedName]int
+
 	// Noun names one plan step in messages ("statement", "operation"), and
 	// Target the system planned against ("database", "cluster").
 	Noun   string
@@ -123,6 +133,21 @@ type Reconciler[T client.Object] struct {
 
 	// DriftInterval defaults to DefaultDriftInterval.
 	DriftInterval time.Duration
+
+	// PendingRetry is the first wait before re-planning a resource whose plan,
+	// taken right after an apply, still has steps. It doubles on every
+	// consecutive pass that leaves steps pending, up to DriftInterval, and
+	// resets once the resource converges. Defaults to DefaultPendingRetry.
+	//
+	// The re-plan can see work just applied as still missing (a broker's
+	// metadata catching up with 76 topics it has just created), and status
+	// writes do not reconcile (SetupWithManager filters on generation), so
+	// without a retry a resource stayed Converged=False for a whole
+	// DriftInterval. The backoff keeps a step that stays pending for good, a
+	// refused best-effort one, from re-applying every few seconds.
+	PendingRetry time.Duration
+
+	retryMu sync.Mutex
 }
 
 // Reconcile brings the target system in line with the resource.
@@ -133,6 +158,7 @@ func (r *Reconciler[T]) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 			// Drop its metric series, or a resource deleted while failing
 			// would alert forever.
 			r.Metrics.forget(req.Namespace, req.Name)
+			r.forgetPending(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -258,7 +284,52 @@ func (r *Reconciler[T]) enforce(ctx context.Context, obj T, s Session, p *plan.P
 	if err := r.Client.Status().Update(ctx, obj); err != nil {
 		return ctrl.Result{}, fmt.Errorf("updating status: %w", err)
 	}
-	return ctrl.Result{RequeueAfter: r.driftInterval()}, nil
+	return r.afterApply(obj, st), nil
+}
+
+// afterApply is how long to wait before reconciling a resource again after an
+// apply: the drift interval once it has converged, else PendingRetry doubled
+// for each consecutive pending pass, capped at the drift interval.
+func (r *Reconciler[T]) afterApply(obj T, st Status) ctrl.Result {
+	key := types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}
+	converged := apimeta.IsStatusConditionTrue(*st.Conditions, ConditionConverged)
+	return ctrl.Result{RequeueAfter: r.retryWait(key, converged)}
+}
+
+func (r *Reconciler[T]) retryWait(key types.NamespacedName, converged bool) time.Duration {
+	r.retryMu.Lock()
+	defer r.retryMu.Unlock()
+	if converged {
+		delete(r.pendingStreak, key)
+		return r.driftInterval()
+	}
+	if r.pendingStreak == nil {
+		r.pendingStreak = map[types.NamespacedName]int{}
+	}
+	n := r.pendingStreak[key]
+	r.pendingStreak[key] = n + 1
+	drift := r.driftInterval()
+	wait := r.pendingRetry()
+	for range n {
+		if wait >= drift {
+			break
+		}
+		wait *= 2
+	}
+	return min(wait, drift)
+}
+
+func (r *Reconciler[T]) forgetPending(key types.NamespacedName) {
+	r.retryMu.Lock()
+	defer r.retryMu.Unlock()
+	delete(r.pendingStreak, key)
+}
+
+func (r *Reconciler[T]) pendingRetry() time.Duration {
+	if r.PendingRetry <= 0 {
+		return DefaultPendingRetry
+	}
+	return r.PendingRetry
 }
 
 // observe records what the plan would change and changes nothing. It receives

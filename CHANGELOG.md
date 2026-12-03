@@ -8,6 +8,19 @@ Pre-stable releases (`v0.x.y`) make no API-stability promise -- breaking changes
 
 ## [Unreleased]
 
+### Fixed
+
+- `reconciler`: a resource whose plan right after an apply still has steps is
+  re-planned soon, not after a whole `DriftInterval`. Since 0.0.2 a status
+  write no longer reconciles, so when the re-plan saw work just applied as
+  still missing (a broker's metadata catching up with topics it had just
+  created), `Converged` stayed `False` for an hour and anything waiting on it
+  timed out (k5s rigs on kafka-access-controller 0.0.4:
+  https://github.com/pinpredict/k5s/issues/365). The new
+  `Reconciler.PendingRetry` (default 2s) is doubled on each consecutive
+  pending pass up to `DriftInterval` and resets once converged, so a step
+  that stays pending for good still backs off to the drift interval.
+
 ## [0.0.2] - 2026-10-26
 
 ### Changed
