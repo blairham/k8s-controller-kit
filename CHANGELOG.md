@@ -8,6 +8,8 @@ Pre-stable releases (`v0.x.y`) make no API-stability promise -- breaking changes
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-03
+
 ### Fixed
 
 - `reconciler`: a resource whose plan right after an apply still has steps is
