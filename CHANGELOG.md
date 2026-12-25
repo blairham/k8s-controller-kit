@@ -8,6 +8,13 @@ Pre-stable releases (`v0.x.y`) make no API-stability promise -- breaking changes
 
 ## [Unreleased]
 
+### Security
+
+- Built with Go 1.27.5, which fixes GO-2026-7049, GO-2026-7051 and
+  GO-2026-7052 in the standard library's `net/http` and HTTP/2.
+- Built with golang.org/x/net v0.64.0, which fixes GO-2026-7051 in IDNA
+  processing.
+
 ## [0.0.3] - 2026-12-03
 
 ### Fixed
